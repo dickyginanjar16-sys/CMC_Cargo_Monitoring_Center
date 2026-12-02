@@ -1,0 +1,364 @@
+-- =====================================================================
+-- CMC (Cargo Monitoring Center) · fungsi uji coba
+-- Jalankan sekali di Supabase → project CMC → SQL Editor → Run.
+-- Aman dijalankan ulang. Tidak menghapus data.
+-- =====================================================================
+
+-- ---------- 0. Kolom & tabel pendukung ----------
+alter table public.agen add column if not exists token text;
+update public.agen set token = replace(gen_random_uuid()::text, '-', '') where token is null;
+alter table public.agen alter column token set default replace(gen_random_uuid()::text, '-', '');
+create unique index if not exists agen_token_key on public.agen(token);
+
+alter table public.perusahaan add column if not exists kota text;
+
+create table if not exists privat.nomor_urut (
+  perusahaan_id uuid not null,
+  prefix text not null,
+  periode text not null,
+  terakhir int not null default 0,
+  primary key (perusahaan_id, prefix, periode)
+);
+
+-- ---------- 1. Helper ----------
+create or replace function privat.peran_saya()
+ returns text language sql stable security definer set search_path to '' as $$
+  select peran from public.pengguna where id = auth.uid() and aktif
+$$;
+
+create or replace function privat.wajib_pengguna()
+ returns uuid language plpgsql stable security definer set search_path to '' as $$
+declare v uuid;
+begin
+  select perusahaan_id into v from public.pengguna where id = auth.uid() and aktif;
+  if v is null then raise exception 'Akun belum terdaftar di perusahaan mana pun'; end if;
+  return v;
+end $$;
+
+create or replace function privat.nomor(p_perusahaan uuid, p_prefix text, p_digit int default 4)
+ returns text language plpgsql security definer set search_path to '' as $$
+declare v_per text := to_char(now() at time zone 'Asia/Jakarta', 'YYMM'); v_n int;
+begin
+  insert into privat.nomor_urut(perusahaan_id, prefix, periode, terakhir)
+  values (p_perusahaan, p_prefix, v_per, 1)
+  on conflict (perusahaan_id, prefix, periode) do update set terakhir = privat.nomor_urut.terakhir + 1
+  returning terakhir into v_n;
+  return p_prefix || '-' || v_per || '-' || lpad(v_n::text, p_digit, '0');
+end $$;
+
+-- urutan tahap scan
+create or replace function privat.tahap_ke(p_jenis text)
+ returns int language sql immutable set search_path to '' as $$
+  select case p_jenis when 'pickup' then 1 when 'gudang' then 2 when 'muat' then 3
+    when 'checkpoint' then 3 when 'bongkar' then 4 when 'terima' then 5 else 0 end
+$$;
+
+create or replace function privat.tahap_koli(p_koli uuid)
+ returns int language sql stable set search_path to '' as $$
+  select coalesce(max(privat.tahap_ke(jenis)), 0) from public.scan_log where koli_id = p_koli
+$$;
+
+-- status STT mengikuti koli yang paling tertinggal
+create or replace function privat.segarkan_status_stt(p_stt uuid)
+ returns void language plpgsql security definer set search_path to '' as $$
+declare v_min int; v_status text; v_cur text;
+begin
+  select status into v_cur from public.stt where id = p_stt;
+  if v_cur in ('batal','ditagih','pod_lengkap') then return; end if;
+  if exists (select 1 from public.pod where stt_id = p_stt) then
+    update public.stt set status = 'terkirim' where id = p_stt and status <> 'terkirim'; return;
+  end if;
+  select min(privat.tahap_koli(k.id)) into v_min from public.koli k where k.stt_id = p_stt;
+  v_status := case coalesce(v_min, 0) when 0 then 'draft' when 1 then 'dipickup' when 2 then 'di_gudang'
+    when 3 then 'dimuat' when 4 then 'tiba_titik' else 'terkirim' end;
+  if v_status = 'dimuat' and exists (
+      select 1 from public.manifest_item mi join public.manifest m on m.id = mi.manifest_id
+      join public.koli k on k.id = mi.koli_id where k.stt_id = p_stt and m.status in ('berangkat','selesai')) then
+    v_status := 'dalam_perjalanan';
+  end if;
+  update public.stt set status = v_status where id = p_stt and status is distinct from v_status;
+end $$;
+
+-- ---------- 2. Daftar perusahaan & pengguna ----------
+-- Dipakai sekali oleh pemilik usaha setelah daftar akun: membuat perusahaan + dirinya sebagai owner.
+create or replace function public.daftar_perusahaan(p_nama_perusahaan text, p_nama_saya text, p_hp text default null)
+ returns uuid language plpgsql security definer set search_path to '' as $$
+declare v_id uuid; v_kode text;
+begin
+  if auth.uid() is null then raise exception 'Harus login'; end if;
+  if exists (select 1 from public.pengguna where id = auth.uid()) then
+    raise exception 'Akun ini sudah terdaftar di perusahaan'; end if;
+  if coalesce(trim(p_nama_perusahaan), '') = '' then raise exception 'Isi nama perusahaan'; end if;
+  v_kode := upper(left(regexp_replace(p_nama_perusahaan, '[^A-Za-z0-9]', '', 'g'), 6)) || '-' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 4);
+  insert into public.perusahaan(kode, nama) values (v_kode, trim(p_nama_perusahaan)) returning id into v_id;
+  insert into public.pengguna(id, perusahaan_id, nama, hp, peran)
+  values (auth.uid(), v_id, coalesce(nullif(trim(p_nama_saya), ''), 'Owner'), p_hp, 'owner');
+  return v_id;
+end $$;
+
+-- Owner/admin menambahkan staf yang SUDAH daftar akun (pakai email yang sama).
+create or replace function public.tambah_pengguna(p_email text, p_nama text, p_peran text, p_hp text default null)
+ returns void language plpgsql security definer set search_path to '' as $$
+declare v_per uuid := privat.wajib_pengguna(); v_uid uuid;
+begin
+  if privat.peran_saya() not in ('owner','admin') then raise exception 'Hanya owner/admin'; end if;
+  if p_peran not in ('admin','gudang','driver','collect') then raise exception 'Peran tidak valid'; end if;
+  select id into v_uid from auth.users where lower(email) = lower(trim(p_email));
+  if v_uid is null then raise exception 'Email % belum daftar akun. Minta staf daftar dulu di halaman login.', p_email; end if;
+  if exists (select 1 from public.pengguna where id = v_uid and perusahaan_id <> v_per) then
+    raise exception 'Akun ini sudah terdaftar di perusahaan lain'; end if;
+  insert into public.pengguna(id, perusahaan_id, nama, hp, peran)
+  values (v_uid, v_per, coalesce(nullif(trim(p_nama), ''), p_email), p_hp, p_peran)
+  on conflict (id) do update set nama = excluded.nama, hp = excluded.hp, peran = excluded.peran, aktif = true;
+end $$;
+
+create or replace function public.atur_pengguna(p_id uuid, p_peran text, p_aktif boolean)
+ returns void language plpgsql security definer set search_path to '' as $$
+declare v_per uuid := privat.wajib_pengguna();
+begin
+  if privat.peran_saya() not in ('owner','admin') then raise exception 'Hanya owner/admin'; end if;
+  if p_id = auth.uid() then raise exception 'Tidak bisa mengubah akun sendiri'; end if;
+  if p_peran not in ('admin','gudang','driver','collect') then raise exception 'Peran tidak valid'; end if;
+  update public.pengguna set peran = p_peran, aktif = p_aktif where id = p_id and perusahaan_id = v_per and peran <> 'owner';
+end $$;
+
+drop policy if exists "owner ubah perusahaan" on public.perusahaan;
+create policy "owner ubah perusahaan" on public.perusahaan for update to authenticated
+  using (id = (select privat.perusahaan_saya()) and (select privat.peran_saya()) in ('owner','admin'))
+  with check (id = (select privat.perusahaan_saya()));
+
+-- ---------- 3. STT ----------
+-- p: {customer_id, layanan_id, titik_tujuan_id, penerima_nama, penerima_alamat, penerima_hp, isi_barang,
+--     cara_antar, koli:[{berat_kg, panjang_cm, lebar_cm, tinggi_cm}]}
+create or replace function public.buat_stt(p jsonb)
+ returns jsonb language plpgsql security definer set search_path to '' as $$
+declare v_per uuid := privat.wajib_pengguna(); v_id uuid; v_no text; k jsonb; i int := 0; r public.stt;
+begin
+  if jsonb_array_length(coalesce(p->'koli', '[]'::jsonb)) = 0 then raise exception 'Isi minimal 1 koli'; end if;
+  if not exists (select 1 from public.customer where id = (p->>'customer_id')::uuid and perusahaan_id = v_per) then raise exception 'Pilih customer'; end if;
+  if not exists (select 1 from public.layanan where id = (p->>'layanan_id')::uuid and perusahaan_id = v_per) then raise exception 'Pilih layanan'; end if;
+  if not exists (select 1 from public.titik where id = (p->>'titik_tujuan_id')::uuid and perusahaan_id = v_per) then raise exception 'Pilih kota tujuan'; end if;
+  if coalesce(trim(p->>'penerima_nama'), '') = '' or coalesce(trim(p->>'penerima_alamat'), '') = '' then
+    raise exception 'Isi nama dan alamat penerima (1 STT = 1 penerima + 1 alamat)'; end if;
+  v_no := privat.nomor(v_per, 'STT');
+  insert into public.stt(perusahaan_id, no_stt, customer_id, layanan_id, titik_tujuan_id, penerima_nama, penerima_alamat,
+    penerima_hp, isi_barang, cara_antar, status_timbang, dibuat_oleh)
+  values (v_per, v_no, (p->>'customer_id')::uuid, (p->>'layanan_id')::uuid, (p->>'titik_tujuan_id')::uuid,
+    trim(p->>'penerima_nama'), trim(p->>'penerima_alamat'), nullif(trim(p->>'penerima_hp'), ''), nullif(trim(p->>'isi_barang'), ''),
+    coalesce(nullif(p->>'cara_antar', ''), 'agen'), coalesce(nullif(p->>'status_timbang', ''), 'final'), auth.uid())
+  returning id into v_id;
+  for k in select * from jsonb_array_elements(p->'koli') loop
+    i := i + 1;
+    insert into public.koli(perusahaan_id, stt_id, no_koli, berat_kg, panjang_cm, lebar_cm, tinggi_cm)
+    values (v_per, v_id, v_no || '-' || i, nullif(k->>'berat_kg', '')::numeric, nullif(k->>'panjang_cm', '')::numeric,
+      nullif(k->>'lebar_cm', '')::numeric, nullif(k->>'tinggi_cm', '')::numeric);
+  end loop;
+  select * into r from public.stt where id = v_id;
+  return jsonb_build_object('id', v_id, 'no_stt', v_no, 'berat_tagih', r.berat_tagih, 'total_biaya', r.total_biaya, 'harga_per_kg', r.harga_per_kg);
+end $$;
+
+-- Ringkasan STT untuk dashboard, daftar, lacak
+create or replace view public.v_stt with (security_invoker = true) as
+select s.id, s.perusahaan_id, s.no_stt, s.created_at, s.status, s.customer_id, c.nama as customer,
+  s.layanan_id, l.nama as layanan, l.lead_time_hari, s.titik_tujuan_id, t.nama as tujuan,
+  s.penerima_nama, s.penerima_alamat, s.penerima_hp, s.isi_barang, s.cara_antar,
+  s.berat_aktual, s.berat_volume, s.berat_tagih, s.harga_per_kg, s.min_kg, s.total_biaya, s.invoice_id,
+  (select count(*) from public.koli k where k.stt_id = s.id) as jml_koli,
+  (select min(sl.waktu) from public.scan_log sl join public.koli k on k.id = sl.koli_id where k.stt_id = s.id) as scan_pertama,
+  (select max(sl.waktu) from public.scan_log sl join public.koli k on k.id = sl.koli_id where k.stt_id = s.id) as scan_terakhir,
+  (select count(distinct sl.koli_id) from public.scan_log sl join public.koli k on k.id = sl.koli_id where k.stt_id = s.id and sl.jenis = 'pickup') as koli_pickup,
+  (select count(distinct sl.koli_id) from public.scan_log sl join public.koli k on k.id = sl.koli_id where k.stt_id = s.id and sl.jenis = 'gudang') as koli_gudang,
+  (select count(distinct sl.koli_id) from public.scan_log sl join public.koli k on k.id = sl.koli_id where k.stt_id = s.id and sl.jenis = 'muat') as koli_muat,
+  (select count(distinct sl.koli_id) from public.scan_log sl join public.koli k on k.id = sl.koli_id where k.stt_id = s.id and sl.jenis = 'bongkar') as koli_bongkar,
+  p.waktu as pod_waktu, p.penerima_nama as pod_nama, p.jenis_bukti as pod_jenis
+from public.stt s
+join public.customer c on c.id = s.customer_id
+join public.layanan l on l.id = s.layanan_id
+join public.titik t on t.id = s.titik_tujuan_id
+left join public.pod p on p.stt_id = s.id;
+
+-- ---------- 4. Manifest ----------
+create or replace function public.buat_manifest(p_rute uuid, p_armada uuid, p_driver uuid, p_tanggal date)
+ returns jsonb language plpgsql security definer set search_path to '' as $$
+declare v_per uuid := privat.wajib_pengguna(); v_id uuid; v_no text;
+begin
+  if not exists (select 1 from public.rute where id = p_rute and perusahaan_id = v_per) then raise exception 'Pilih rute'; end if;
+  if not exists (select 1 from public.rute_titik where rute_id = p_rute) then raise exception 'Rute belum punya titik drop'; end if;
+  v_no := privat.nomor(v_per, 'MNF', 3);
+  insert into public.manifest(perusahaan_id, no_manifest, rute_id, armada_id, driver_id, tanggal_berangkat, status)
+  values (v_per, v_no, p_rute, p_armada, p_driver, coalesce(p_tanggal, current_date), 'draft') returning id into v_id;
+  return jsonb_build_object('id', v_id, 'no_manifest', v_no);
+end $$;
+
+create or replace function public.ubah_status_manifest(p_id uuid, p_status text)
+ returns void language plpgsql security definer set search_path to '' as $$
+declare v_per uuid := privat.wajib_pengguna(); r record;
+begin
+  if p_status not in ('berangkat','selesai','batal') then raise exception 'Status tidak valid'; end if;
+  update public.manifest set status = p_status where id = p_id and perusahaan_id = v_per;
+  if not found then raise exception 'Manifest tidak ditemukan'; end if;
+  for r in select distinct k.stt_id from public.manifest_item mi join public.koli k on k.id = mi.koli_id where mi.manifest_id = p_id loop
+    perform privat.segarkan_status_stt(r.stt_id);
+  end loop;
+end $$;
+
+-- ---------- 5. Scan ----------
+-- p_jenis: pickup | gudang | muat | bongkar. Hasil: {level: ok|warn|bad, judul, pesan, no_stt, tujuan}
+create or replace function public.scan_koli(p_kode text, p_jenis text, p_manifest uuid default null,
+  p_titik uuid default null, p_lat double precision default null, p_lng double precision default null)
+ returns jsonb language plpgsql security definer set search_path to '' as $$
+declare
+  v_per uuid := privat.wajib_pengguna(); k public.koli; s public.stt; m public.manifest;
+  v_cur int; v_tgt int := privat.tahap_ke(p_jenis); v_urut int; v_tujuan text; v_jauh int; v_done int; v_tot int;
+  v_warn text; v_kota_jauh text;
+begin
+  if p_jenis not in ('pickup','gudang','muat','bongkar') then raise exception 'Jenis scan tidak valid'; end if;
+  select * into k from public.koli where perusahaan_id = v_per and no_koli = upper(trim(p_kode));
+  if not found then
+    return jsonb_build_object('level','bad','judul','Koli tidak terdaftar','pesan','Nomor ' || upper(trim(p_kode)) || ' tidak ada di sistem. Cek stiker.');
+  end if;
+  select * into s from public.stt where id = k.stt_id;
+  select nama into v_tujuan from public.titik where id = s.titik_tujuan_id;
+  if s.status = 'batal' then return jsonb_build_object('level','bad','judul','STT dibatalkan','pesan', s.no_stt || ' sudah dibatalkan.'); end if;
+  v_cur := privat.tahap_koli(k.id);
+  if v_cur >= v_tgt then
+    return jsonb_build_object('level','warn','judul','Sudah discan','pesan', k.no_koli || ' sudah melewati tahap ini, tidak dicatat dua kali.','no_stt',s.no_stt,'tujuan',v_tujuan);
+  end if;
+  if (p_jenis = 'muat' and v_cur < 2) or (p_jenis = 'bongkar' and v_cur < 3) then
+    return jsonb_build_object('level','bad','judul','Tahap dilompati','pesan',
+      k.no_koli || case when p_jenis = 'muat' then ' belum discan masuk gudang.' else ' belum discan muat truk.' end,'no_stt',s.no_stt,'tujuan',v_tujuan);
+  end if;
+
+  if p_jenis = 'muat' then
+    if p_manifest is null then raise exception 'Pilih manifest dulu'; end if;
+    select * into m from public.manifest where id = p_manifest and perusahaan_id = v_per;
+    if not found then raise exception 'Manifest tidak ditemukan'; end if;
+    if m.status not in ('draft','dimuat') then raise exception 'Manifest sudah berangkat/selesai'; end if;
+    select urutan into v_urut from public.rute_titik where rute_id = m.rute_id and titik_id = s.titik_tujuan_id;
+    if v_urut is null then
+      return jsonb_build_object('level','bad','judul','SALAH TUJUAN · JANGAN DIMUAT',
+        'pesan', k.no_koli || ' tujuan ' || v_tujuan || ', tidak ada di rute manifest ' || m.no_manifest || '.','no_stt',s.no_stt,'tujuan',v_tujuan);
+    end if;
+    -- koli tujuan lebih jauh yang masih di gudang
+    select count(*), string_agg(distinct t.nama, ', ') into v_jauh, v_kota_jauh
+    from public.koli k2 join public.stt s2 on s2.id = k2.stt_id
+    join public.rute_titik rt on rt.rute_id = m.rute_id and rt.titik_id = s2.titik_tujuan_id
+    join public.titik t on t.id = s2.titik_tujuan_id
+    where k2.perusahaan_id = v_per and rt.urutan > v_urut and s2.status <> 'batal' and privat.tahap_koli(k2.id) = 2;
+    if v_jauh > 0 then v_warn := 'Masih ada ' || v_jauh || ' koli tujuan lebih jauh (' || v_kota_jauh || ') di gudang yang sebaiknya dimuat lebih dulu.'; end if;
+    insert into public.manifest_item(perusahaan_id, manifest_id, koli_id, titik_drop_id, urutan_muat)
+    values (v_per, m.id, k.id, s.titik_tujuan_id, v_urut) on conflict (manifest_id, koli_id) do nothing;
+    update public.manifest set status = 'dimuat' where id = m.id and status = 'draft';
+  end if;
+
+  if p_jenis = 'bongkar' and p_titik is not null and p_titik <> s.titik_tujuan_id then
+    return jsonb_build_object('level','bad','judul','BUKAN TITIK BONGKAR','pesan', k.no_koli || ' tujuan ' || v_tujuan || ', jangan diturunkan di sini.','no_stt',s.no_stt,'tujuan',v_tujuan);
+  end if;
+
+  insert into public.scan_log(perusahaan_id, koli_id, jenis, manifest_id, titik_id, lat, lng, petugas_id)
+  values (v_per, k.id, p_jenis, case when p_jenis = 'muat' then p_manifest end,
+    case when p_jenis = 'bongkar' then s.titik_tujuan_id else p_titik end, p_lat, p_lng, auth.uid());
+  perform privat.segarkan_status_stt(s.id);
+
+  select count(*) filter (where privat.tahap_koli(id) >= v_tgt), count(*) into v_done, v_tot from public.koli where stt_id = s.id;
+  if v_warn is not null then
+    return jsonb_build_object('level','warn','judul','Tercatat, tapi cek urutan muat','pesan', v_warn,'no_stt',s.no_stt,'tujuan',v_tujuan,'done',v_done,'total',v_tot);
+  end if;
+  return jsonb_build_object('level','ok','judul','OK · ' || k.no_koli,'pesan', s.no_stt || ' ke ' || v_tujuan || ' · koli ' || v_done || '/' || v_tot || ' sudah discan',
+    'no_stt',s.no_stt,'tujuan',v_tujuan,'done',v_done,'total',v_tot);
+end $$;
+
+-- POD oleh admin/driver (bukan lewat link agen)
+create or replace function public.simpan_pod(p_no_stt text, p_nama text, p_jenis text, p_gambar text,
+  p_lat double precision default null, p_lng double precision default null)
+ returns void language plpgsql security definer set search_path to '' as $$
+declare v_per uuid := privat.wajib_pengguna(); s public.stt;
+begin
+  select * into s from public.stt where perusahaan_id = v_per and no_stt = upper(trim(p_no_stt));
+  if not found then raise exception 'STT tidak ditemukan'; end if;
+  perform privat.catat_pod(s, p_nama, p_jenis, p_gambar, p_lat, p_lng, 'driver', null);
+end $$;
+
+-- ---------- 6. Link agen (tanpa login) ----------
+create or replace function privat.catat_pod(s public.stt, p_nama text, p_jenis text, p_gambar text,
+  p_lat double precision, p_lng double precision, p_oleh text, p_agen uuid)
+ returns void language plpgsql security definer set search_path to '' as $$
+declare k record;
+begin
+  if p_jenis not in ('ttd','stempel') then raise exception 'Jenis bukti tidak valid'; end if;
+  if length(coalesce(p_gambar, '')) > 600000 then raise exception 'Gambar terlalu besar'; end if;
+  if exists (select 1 from public.pod where stt_id = s.id) then raise exception 'Bukti terima STT ini sudah ada'; end if;
+  insert into public.pod(perusahaan_id, stt_id, penerima_nama, jenis_bukti, ttd_url, foto_url, lat, lng, diambil_oleh, agen_id)
+  values (s.perusahaan_id, s.id, coalesce(nullif(trim(p_nama), ''), s.penerima_nama), p_jenis,
+    case when p_jenis = 'ttd' then p_gambar end, case when p_jenis = 'stempel' then p_gambar end, p_lat, p_lng, p_oleh, p_agen);
+  for k in select id from public.koli where stt_id = s.id loop
+    if privat.tahap_koli(k.id) < 4 then
+      insert into public.scan_log(perusahaan_id, koli_id, jenis, titik_id, lat, lng, catatan, petugas_id)
+      values (s.perusahaan_id, k.id, 'bongkar', s.titik_tujuan_id, p_lat, p_lng, 'otomatis saat bukti terima', null);
+    end if;
+    insert into public.scan_log(perusahaan_id, koli_id, jenis, titik_id, lat, lng, catatan, petugas_id)
+    values (s.perusahaan_id, k.id, 'terima', s.titik_tujuan_id, p_lat, p_lng, 'bukti terima ' || p_oleh, null);
+  end loop;
+  update public.stt set status = 'terkirim' where id = s.id;
+end $$;
+
+create or replace function public.agen_daftar(p_token text)
+ returns jsonb language plpgsql stable security definer set search_path to '' as $$
+declare a public.agen; v_titik text; v_pt text;
+begin
+  select * into a from public.agen where token = p_token and aktif;
+  if not found then raise exception 'Link agen tidak valid atau sudah dinonaktifkan'; end if;
+  select nama into v_titik from public.titik where id = a.titik_id;
+  select nama into v_pt from public.perusahaan where id = a.perusahaan_id;
+  return jsonb_build_object('agen', a.nama, 'titik', v_titik, 'perusahaan', v_pt, 'stt', coalesce((
+    select jsonb_agg(jsonb_build_object('no_stt', s.no_stt, 'penerima', s.penerima_nama, 'alamat', s.penerima_alamat,
+      'hp', s.penerima_hp, 'isi', s.isi_barang, 'status', s.status,
+      'koli', (select count(*) from public.koli k where k.stt_id = s.id),
+      'pod', (select jsonb_build_object('nama', p.penerima_nama, 'waktu', p.waktu) from public.pod p where p.stt_id = s.id))
+      order by (s.status = 'terkirim'), s.created_at desc)
+    from public.stt s
+    where s.perusahaan_id = a.perusahaan_id and s.titik_tujuan_id = a.titik_id
+      and s.status in ('dimuat','dalam_perjalanan','tiba_titik','terkirim')
+      and s.created_at > now() - interval '30 days'), '[]'::jsonb));
+end $$;
+
+create or replace function public.agen_pod(p_token text, p_no_stt text, p_nama text, p_jenis text, p_gambar text,
+  p_lat double precision default null, p_lng double precision default null)
+ returns void language plpgsql security definer set search_path to '' as $$
+declare a public.agen; s public.stt;
+begin
+  select * into a from public.agen where token = p_token and aktif;
+  if not found then raise exception 'Link agen tidak valid'; end if;
+  select * into s from public.stt where perusahaan_id = a.perusahaan_id and no_stt = upper(trim(p_no_stt))
+    and titik_tujuan_id = a.titik_id;
+  if not found then raise exception 'STT bukan untuk titik agen ini'; end if;
+  if s.status not in ('dimuat','dalam_perjalanan','tiba_titik') then raise exception 'STT ini belum dimuat atau sudah selesai'; end if;
+  perform privat.catat_pod(s, p_nama, p_jenis, p_gambar, p_lat, p_lng, 'agen', a.id);
+end $$;
+
+-- ---------- 7. Hak akses fungsi ----------
+revoke all on function public.agen_daftar(text) from public;
+revoke all on function public.agen_pod(text, text, text, text, text, double precision, double precision) from public;
+grant execute on function public.agen_daftar(text) to anon, authenticated;
+grant execute on function public.agen_pod(text, text, text, text, text, double precision, double precision) to anon, authenticated;
+
+revoke all on function public.daftar_perusahaan(text, text, text) from public, anon;
+revoke all on function public.tambah_pengguna(text, text, text, text) from public, anon;
+revoke all on function public.atur_pengguna(uuid, text, boolean) from public, anon;
+revoke all on function public.buat_stt(jsonb) from public, anon;
+revoke all on function public.buat_manifest(uuid, uuid, uuid, date) from public, anon;
+revoke all on function public.ubah_status_manifest(uuid, text) from public, anon;
+revoke all on function public.scan_koli(text, text, uuid, uuid, double precision, double precision) from public, anon;
+revoke all on function public.simpan_pod(text, text, text, text, double precision, double precision) from public, anon;
+grant execute on function public.daftar_perusahaan(text, text, text) to authenticated;
+grant execute on function public.tambah_pengguna(text, text, text, text) to authenticated;
+grant execute on function public.atur_pengguna(uuid, text, boolean) to authenticated;
+grant execute on function public.buat_stt(jsonb) to authenticated;
+grant execute on function public.buat_manifest(uuid, uuid, uuid, date) to authenticated;
+grant execute on function public.ubah_status_manifest(uuid, text) to authenticated;
+grant execute on function public.scan_koli(text, text, uuid, uuid, double precision, double precision) to authenticated;
+grant execute on function public.simpan_pod(text, text, text, text, double precision, double precision) to authenticated;
+grant select on public.v_stt to authenticated;
+
+notify pgrst, 'reload schema';
+
